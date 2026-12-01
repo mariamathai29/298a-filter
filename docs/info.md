@@ -69,7 +69,55 @@ Further architectural details may be found under spi_arch.pdf and core_arch.pdf.
 
 ## How to test
 
-TODO
+### RTL Simulation
+
+The design is verified using cocotb testbenches covering the
+top-level design, SPI interfaces, and filter core.
+
+From the repository root:
+
+```sh
+cd test
+make
+```
+
+### Gate-Level Simulation
+
+The top-level tests can also be executed against the
+synthesized gate-level netlist:
+
+```sh
+cd test
+make GATES=yes
+```
+
+### Performance Evaluation
+
+Evaluation scripts assess the adaptive filter's performance under interference
+cancellation and system identification scenarios.
+
+To prepare the gate-level evaluation environment, download
+the `tt_submission` artifact from a successful GitHub Actions
+build:
+
+```sh
+cd evals
+gh run download -n tt_submission
+cp tt_submission/tt_um_filter_top.v gate_level_netlist.v
+```
+
+Install the GF180MCU PDK:
+
+```sh
+pip install ciel
+PDK_ROOT=$PWD/pdk ciel enable --pdk-family gf180mcu 54435919abffb937387ec956209f9cf5fd2dfbee
+```
+
+From the repository root, execute:
+
+```sh
+sh evals/run_all.sh
+```
 
 ## External hardware
 

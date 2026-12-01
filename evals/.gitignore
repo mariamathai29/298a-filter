@@ -1,0 +1,8 @@
+sim_build/
+__pycache__/
+results.xml
+# made or downloaded locally
+gate_level_netlist.v
+pdk/
+figures/
+runs/
