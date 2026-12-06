@@ -31,14 +31,16 @@ e = r - y is the abdominal signal with the mother's beat removed.
 Each run: the weights start at 0 after reset and adapt for --adapt-s seconds,
 then adapt_en goes low and the frozen weights filter the last --frozen-s
 seconds, which are the only part that is scored.  mu is fixed for the run; it is
-picked by running the Python model at all 8 mu_sel values and keeping the most
-accurate one (synthetic: fetal SNR, BPM error as the tie-break; real: fetal-beat
-F1 against the reference beats, mother QRS reduction as the tie-break).
+picked by running the Python model at all 8 mu_sel values and keeping the smallest
+one whose frozen-window score is within MU_TOL of the best (synthetic: fetal SNR
+within 0.5 dB; real: fetal-beat F1 within 0.02), i.e. the slowest adaptation that
+is still about as accurate, so the learning is visible in the outputs.
 
 The chip run goes through the SPI pins only (fetal_top.py, `make SUITE=top`), is
 checked bit for bit against the Python model, and is cached in <outdir>/cache/.
 
-Outputs in <outdir>/:  <tag>_monitor.gif (scrolling patient monitor),
+Outputs in <outdir>/:  <tag>_monitor.gif (scrolling patient monitor; its bottom row
+is the true fetal ECG for synthetic data, the fetal scalp electrode for --real),
 <tag>_heartbeat_fetal.wav (a beep per beat found in the chip output e),
 <tag>_heartbeat_abdomen.wav (same detector on the raw abdominal input r, i.e.
 without the chip), <tag>_summary.png, plus a BPM printout.
@@ -93,6 +95,7 @@ ADFECGDB = "adfecgdb"          # PhysioNet project name
 REAL_PEAK = 0.85               # max |u|, |r| of the clip after scaling, FS
 HP_HZ, MAINS_HZ = 0.7, 50.0    # baseline-drift high-pass; mains notch (recorded in Poland)
 TPL_PRE_S, TPL_POST_S = 0.25, 0.45    # template span around the mother's R peak (post <= 0.7 RR)
+DIRECT_CH = "Direct_1"         # fetal scalp-electrode ECG, shown in the GIF as the reference
 FHR_RANGE = (110, 160)         # normal fetal heart rate, BPM
 
 # beat detector (Pan-Tompkins style, numpy only)
@@ -104,11 +107,12 @@ THR_WIN_S = 3.0                # window of the moving max the threshold follows
 QRS_HALF_S = 0.05              # mother QRS window for the energy-reduction metric
 MATCH_TOL_S = 0.05             # detected beat within 50 ms of a reference beat = hit
 EDGE_S = 0.5                   # beats this close to a window edge are not scored
-TIE_DB = 0.5                   # synthetic: scores within this of the best tie -> BPM error decides
+MU_TOL = dict(snr=0.5, f1=0.02)   # mu pick: smallest mu_sel within this of the best score
+                                  # (fetal SNR in dB for synthetic, fetal-beat F1 for real)
 
 # outputs
 WAV_RATE, BEEP_HZ, BEEP_S = 8000, 1000.0, 0.06
-GIF_FPS, GIF_SPEED, GIF_WIN_S = 10, 2.0, 4.0   # GIF plays at 2x real time
+GIF_FPS, GIF_SPEED, GIF_WIN_S = 10, 2.0, 4.0   # 10 frames/s, constant 2x real time, 4 s window
 HR_WIN_S = 5.0                 # monitor readout: median RR of the last 5 s
 DPI = 140
 MAKE_ARGS = ["SUITE=top", "COCOTB_TEST_MODULES=fetal_top"]
@@ -181,7 +185,9 @@ def synthetic_inputs(n, seed=0):
     desc = (f"synthetic: mother {MOTHER_BPM:.0f} BPM, fetus {FETAL_BPM:.0f} BPM, "
             f"path h = {list(PATH_H)} (4 taps, fixed)")
     return dict(u=u, r=r, truth=truth, desc=desc, mother_beats=detect_beats(u, "mother"),
-                u_label="MATERNAL ECG  chest lead (chip input u)")
+                u_label="MATERNAL ECG  chest lead (chip input u)",
+                fetal_ref=fetal, fetal_ref_same_scale=True,
+                fetal_ref_label="TRUE FETAL ECG  (the generated fetal signal inside r)")
 
 
 # ============================ real data (PhysioNet ADFECGDB) ============================
@@ -254,12 +260,15 @@ def real_inputs(n, fz, args):
     # filter with a margin so the filter edges fall outside the demo clip
     margin = 5 * fs0
     lo, hi = max(0, a - margin), min(len(sig), b + margin)
-    x = sig[lo:hi, names.index(args.lead)].astype(float)
-    x = signal.sosfiltfilt(signal.butter(2, HP_HZ, "highpass", fs=fs0, output="sos"), x)
-    x = signal.filtfilt(*signal.iirnotch(MAINS_HZ, 30, fs=fs0), x)
-    x = signal.resample_poly(x, 1, dec)
     k = (a - lo) // dec
-    r = scale_q(x[k:k + n])
+
+    def prep(ch):
+        x = sig[lo:hi, names.index(ch)].astype(float)
+        x = signal.sosfiltfilt(signal.butter(2, HP_HZ, "highpass", fs=fs0, output="sos"), x)
+        x = signal.filtfilt(*signal.iirnotch(MAINS_HZ, 30, fs=fs0), x)
+        return signal.resample_poly(x, 1, dec)[k:k + n]
+
+    r = scale_q(prep(args.lead))
     mb = detect_beats(r, "mother")
     u = scale_q(template_ref(r.astype(float), mb, fz))
     ann = wfdb.rdann(str(edf), "qrs")
@@ -267,8 +276,14 @@ def real_inputs(n, fz, args):
     truth = dict(fetal_beats=fb[(fb >= 0) & (fb < n / FS)])
     desc = (f"PhysioNet ADFECGDB {args.record}, {args.start:g}-{args.start + n / FS:g} s, "
             f"r = {args.lead}, u = mother's beat template")
-    return dict(u=u, r=r, truth=truth, desc=desc, mother_beats=mb,
-                u_label="MOTHER'S BEAT TEMPLATE  (chip input u)")
+    out = dict(u=u, r=r, truth=truth, desc=desc, mother_beats=mb,
+               u_label="MOTHER'S BEAT TEMPLATE  (chip input u)")
+    if DIRECT_CH in names:
+        # display only: scalp-electrode fetal ECG, same filtering, normalized (never sent to the chip)
+        x = prep(DIRECT_CH)
+        out.update(fetal_ref=x / np.percentile(np.abs(x), 99.9), fetal_ref_same_scale=False,
+                   fetal_ref_label=f"FETAL SCALP ELECTRODE  {DIRECT_CH} (reference, not a chip signal)")
+    return out
 
 
 # ============================ Python model (golden) ============================
@@ -424,17 +439,6 @@ def mother_reduction(r, e, mother_beats, a, b, truth):
     return db(np.sum(rm[mask] ** 2), np.sum(em[mask] ** 2))
 
 
-def per_beat_reduction(r, e, mother_beats, truth):
-    rm, em = mother_part(r, truth), mother_part(e, truth)
-    h = int(QRS_HALF_S * FS)
-    out = []
-    for t in mother_beats:
-        i = int(round(t * FS))
-        s = slice(max(0, i - h), i + h + 1)
-        out.append(db(np.sum(rm[s] ** 2), np.sum(em[s] ** 2)))
-    return np.array(out)
-
-
 def fetal_snr(x, truth, a, b):
     f = truth["fetal"][a:b]
     return db(np.sum(f ** 2), np.sum((x[a:b] - f) ** 2))
@@ -455,11 +459,11 @@ def score(e, d, a, b):
 
 
 def pick_mu(scores, synthetic):
-    if not synthetic:
-        return max(scores, key=lambda m: (round(scores[m]["f1"], 3), scores[m]["red"]))
-    best = max(s["snr"] for s in scores.values())
-    tied = [m for m, s in scores.items() if s["snr"] >= best - TIE_DB]
-    return min(tied, key=lambda m: (np.nan_to_num(scores[m]["bpm_err"], nan=1e9), -scores[m]["snr"]))
+    # Smallest step size whose frozen-window score is within MU_TOL of the best one:
+    # the slowest adaptation that still ends up (nearly) as accurate, so it is visible.
+    key = "snr" if synthetic else "f1"
+    best = max(s[key] for s in scores.values())
+    return min(m for m, s in scores.items() if s[key] >= best - MU_TOL[key] - 1e-9)
 
 
 # ============================ outputs ============================
@@ -489,48 +493,80 @@ def write_gif(path, d):
     n, fz = len(u), d["freeze_at"]
     t = np.arange(n) / FS
     w_est = weights_from_monitor(d["w_mon"])
+    true_fb = d["truth"]["fetal_beats"]
+    synthetic = "fetal" in d["truth"]
+    ref_word = "true" if synthetic else "reference"
+    has_ref = d.get("fetal_ref") is not None
     plt.style.use("dark_background")
-    fig, axes = plt.subplots(3, 1, figsize=(8, 4.6), dpi=80, sharex=False)
-    fig.subplots_adjust(left=0.03, right=0.80, top=0.86, bottom=0.04, hspace=0.35)
-    rows = [(u, "#33ff66", d["u_label"]),
-            (r, "#ffd633", "ABDOMEN  mother + fetus (chip input r)"),
-            (e, "#33ddff", "FETAL ECG  chip output e = r - y")]
+    nrow = 4 if has_ref else 3
+    fig, axes = plt.subplots(nrow, 1, figsize=(8, 1.45 * nrow + 0.4), dpi=80, sharex=False)
+    fig.subplots_adjust(left=0.03, right=0.80, top=0.885, bottom=0.03, hspace=0.42)
+    pink = "#ff66cc"
+    rows = [(u, "#33ff66", d["u_label"], ylim_of(u)),
+            (r, "#ffd633", "ABDOMEN  mother + fetus (chip input r)", ylim_of(r)),
+            (e, "#33ddff", f"FETAL ECG  chip output e = r - y     \u25bc found in e   \u25b2 {ref_word} beat",
+             ylim_of(e[fz:]))]
+    if has_ref:
+        x = np.asarray(d["fetal_ref"], float)
+        rows.append((x, pink, d["fetal_ref_label"],
+                     rows[2][3] if d.get("fetal_ref_same_scale") else ylim_of(x)))
     lines = []
-    for ax, (x, col, title) in zip(axes, rows):
-        ax.set_ylim(*ylim_of(x[fz:] if x is e else x))
+    for ax, (x, col, title, lim) in zip(axes, rows):
+        ax.set_ylim(*lim)
         ax.set_xticks([])
         ax.set_yticks([])
         for s in ax.spines.values():
             s.set_color("#333333")
         ax.set_title(title, loc="left", fontsize=9, color=col, pad=2)
         lines.append(ax.plot([], [], color=col, lw=1.2)[0])
-    marks = axes[2].plot([], [], "v", color="white", ms=5)[0]
-    hr = fig.text(0.82, 0.70, "", color="#33ff66", fontsize=18, weight="bold", va="center")
-    fhr = fig.text(0.82, 0.18, "", color="#33ddff", fontsize=18, weight="bold", va="center")
-    fig.text(0.82, 0.79, "HR  mother", color="#33ff66", fontsize=8)
-    fig.text(0.82, 0.27, "FHR  fetus", color="#33ddff", fontsize=8)
-    status = fig.text(0.03, 0.95, "", fontsize=11, weight="bold", va="center")
-    wtxt = fig.text(0.82, 0.48, "", fontsize=8, color="#bbbbbb", va="center", family="monospace")
-    fig.text(0.03, 0.905, d["desc"], fontsize=7, color="#999999", va="center")
+    ax_e = axes[2]
+    marks = ax_e.plot([], [], "v", color="white", ms=5)[0]
+    ref_marks = ax_e.plot([], [], "^", color=pink, ms=5)[0]
+
+    def side(k, label, color):
+        # readout to the right of row k: small label at the top, big number at the centre
+        p = axes[k].get_position()
+        fig.text(0.82, p.y1 - 0.01, label, color=color, fontsize=8, va="top")
+        return fig.text(0.82, (p.y0 + p.y1) / 2 - 0.01, "", color=color, fontsize=18,
+                        weight="bold", va="center")
+
+    hr = side(0, "HR  mother", "#33ff66")
+    p = axes[1].get_position()
+    wtxt = fig.text(0.82, (p.y0 + p.y1) / 2, "", fontsize=8, color="#bbbbbb", va="center",
+                    family="monospace")
+    fhr = side(2, "FHR  fetus (from e)", "#33ddff")
+    fhr_ref = side(3, f"FHR  {ref_word}", pink) if has_ref else None
+    status = fig.text(0.03, 0.968, "", fontsize=11, weight="bold", va="center")
+    fig.text(0.03, 0.932, f"{d['desc']}   |   plays at {GIF_SPEED:g}x real time", fontsize=7,
+             color="#999999", va="center")
+    # One frame every `step` seconds of signal from t = 0 to the end, all with the same
+    # duration (1 / GIF_FPS), so the whole GIF plays at one constant speed.  Early frames
+    # show an empty window that fills from the right as the data arrives.
     step = GIF_SPEED / GIF_FPS
-    times = np.arange(GIF_WIN_S, n / FS + 1e-9, step)
+    times = np.arange(int(round(n / FS / step)) + 1) * step
 
     def frame(tn):
-        i1 = min(n, int(tn * FS))
+        i1 = min(n, int(round(tn * FS)))
         i0 = max(0, i1 - int(GIF_WIN_S * FS))
-        for ln, (x, _, _) in zip(lines, rows):
+        for ln, (x, _, _, _) in zip(lines, rows):
             ln.set_data(t[i0:i1], x[i0:i1])
             ln.axes.set_xlim(tn - GIF_WIN_S, tn)
+        lo, hi = ax_e.get_ylim()
         fb = d["fetal_e"][(d["fetal_e"] >= t[i0]) & (d["fetal_e"] < tn)]
-        marks.set_data(fb, np.full(len(fb), axes[2].get_ylim()[1] * 0.85))
-        for txt, beats in ((hr, d["mother_beats"]), (fhr, d["fetal_e"])):
+        marks.set_data(fb, np.full(len(fb), hi * 0.85))
+        tb = true_fb[(true_fb >= t[i0]) & (true_fb < tn)]
+        ref_marks.set_data(tb, np.full(len(tb), lo * 0.85))
+        readouts = [(hr, d["mother_beats"]), (fhr, d["fetal_e"])]
+        if fhr_ref is not None:
+            readouts.append((fhr_ref, true_fb))
+        for txt, beats in readouts:
             v = running_hr(beats, tn)
             txt.set_text("--" if np.isnan(v) else f"{v:.0f}")
         frozen = i1 > fz
         status.set_text(f"t = {tn:4.1f} s   " + ("WEIGHTS FROZEN (adapt_en = 0)" if frozen else
                         f"CHIP ADAPTING (mu = {mu_label(d['mu'])})"))
         status.set_color("#33ddff" if frozen else "#ff9933")
-        w = w_est[i1 - 1]
+        w = w_est[i1 - 1] if i1 > 0 else np.zeros(4)
         wtxt.set_text("chip weights\n" + "\n".join(f"w{k} {w[k]:+.2f}" for k in range(4)))
         return lines
 
@@ -546,18 +582,23 @@ def write_summary(path, d, scores):
     synthetic = "fetal" in truth
     key = "snr" if synthetic else "f1"
     t = np.arange(n) / FS
-    fig, ax = plt.subplots(2, 2, figsize=(13, 7.5))
+    fig = plt.figure(figsize=(13, 7.5))
+    gs = fig.add_gridspec(2, 2)
     mus = sorted(scores)
-    a = ax[0, 0]
+    a = fig.add_subplot(gs[0, 0])
     a.plot(mus, [scores[m][key] for m in mus], "o-")
+    best = max(scores[m][key] for m in mus)
+    tol_txt = f"{MU_TOL[key]:g} dB" if synthetic else f"{MU_TOL[key]:g}"
+    a.axhline(best - MU_TOL[key], color="0.5", ls=":", label=f"best - {tol_txt} (tolerance)")
     a.plot([d["mu"]], [scores[d["mu"]][key]], "r*", ms=14, label=f"chosen mu_sel {d['mu']}")
     a.set_xticks(mus, [f"{m}\n{mu_label(m)}" for m in mus])
     a.set_xlabel("mu_sel (mu)")
     a.set_ylabel("fetal SNR in e, dB" if synthetic else "fetal beat F1 vs reference beats")
-    a.set_title("Python-model mu sweep, scored on the frozen window")
+    a.set_title("Python-model mu sweep, scored on the frozen window\n"
+                "(chosen: smallest mu_sel within tolerance of the best)", fontsize=10)
     a.grid(alpha=0.3)
-    a.legend()
-    a = ax[0, 1]
+    a.legend(fontsize=8)
+    a = fig.add_subplot(gs[0, 1])
     t0 = fz / FS + (n - fz) / FS / 2
     s = slice(int(t0 * FS), int((t0 + 3) * FS))
     a.plot(t[s], r[s] / Q_SIG, color="0.6", lw=1, label="abdomen r (chip input)")
@@ -576,22 +617,13 @@ def write_summary(path, d, scores):
     a.set_ylabel("FS")
     a.legend(fontsize=8, loc="lower right")
     a.grid(alpha=0.3)
-    a = ax[1, 0]
-    red = per_beat_reduction(r.astype(float), e.astype(float), d["mother_beats"], truth)
-    a.plot(d["mother_beats"], red, ".-")
-    a.axvline(fz / FS, color="k", ls=":", label="weights frozen")
-    a.set_xlabel("time, s")
-    a.set_ylabel("dB")
-    a.set_title("Mother's QRS energy removed by the chip, per beat")
-    a.grid(alpha=0.3)
-    a.legend()
-    a = ax[1, 1]
+    a = fig.add_subplot(gs[1, :])
     w = weights_from_monitor(d["w_mon"])
     for k in range(4):
         a.plot(t, w[:, k], color=f"C{k}", lw=1, label=f"w{k} (monitor lane, Q2.6)")
         if "h" in truth:
             a.axhline(truth["h"][k], color=f"C{k}", ls="--", lw=0.8)
-    a.axvline(fz / FS, color="k", ls=":")
+    a.axvline(fz / FS, color="k", ls=":", label="weights frozen")
     a.set_xlabel("time, s")
     a.set_title("Chip weights" + (" (dashed: true path)" if "h" in truth else ""))
     a.grid(alpha=0.3)
@@ -685,6 +717,11 @@ def main():
         print(f"  mu_sel {mu}  mu {mu_label(mu):>5}   {main_txt}   mother QRS reduction "
               f"{s['red']:5.1f} dB   fetal BPM error {s['bpm_err']:5.1f}"
               f"{'   <- chosen' if mu == chosen else ''}")
+    if args.mu is None:
+        key = "snr" if synthetic else "f1"
+        print(f"  (chosen: smallest mu_sel with {'fetal SNR' if synthetic else 'fetal beat F1'} within "
+              f"{MU_TOL[key]:g}{' dB' if synthetic else ''} of the best, so the adaptation is slower "
+              f"and visible)")
 
     if args.backend == "top":
         run = chip_run(u, r, chosen, fz, cache, args.resim)
