@@ -115,28 +115,21 @@ module filter_core (
     wire signed [13:0] w_new;
     wire w_write;
 
-    // rotate or update half tap rings
+    // rotate or update tap rings
     always @(posedge clk or posedge rst) begin
         if (rst) begin
             x[0] <= 8'sd0;
             x[1] <= 8'sd0;
-        end else if (go) begin
-            x[0] <= d_u;
-            x[1] <= x[0];
-        end else if (rot) begin
-            x[0] <= x[1];
-            x[1] <= x[2];
-        end
-    end
-
-    always @(posedge clk or posedge rst) begin
-        if (rst) begin
             x[2] <= 8'sd0;
             x[3] <= 8'sd0;
         end else if (go) begin
+            x[0] <= d_u;
+            x[1] <= x[0];
             x[2] <= x[1];
             x[3] <= x[2];
         end else if (rot) begin
+            x[0] <= x[1];
+            x[1] <= x[2];
             x[2] <= x[3];
             x[3] <= x[0];
         end
