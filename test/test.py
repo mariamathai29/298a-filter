@@ -6,7 +6,7 @@ from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, Timer
 
 import filter_golden
-from dut_tb import DutTB
+from dut_tb import DutTB, TCLK_NS, TSCLK_NS
 
 import math
 import random
@@ -165,7 +165,7 @@ async def test_saturation_flag(dut): # sat not set for small/non saturated frame
 # so a different phase can move a sample by one clk. Every phase must give the
 # same frames, also at the maximum rate (24 clk per sample).
 
-TCLK_PS, TSCLK_PS = 25_000, 50_000
+TCLK_PS, TSCLK_PS = TCLK_NS * 1000, TSCLK_NS * 1000 # from dut_tb, so the periods stay in step
 # SCLK_IN rising edge in ps after a clk rising edge: on the edge, 1 ps either
 # side of it, the falling clk edge (12,500) and steps of 2.5 ns between
 PHASES_PS = [0, 1, 2_500, 5_000, 7_500, 10_000, 12_500, 15_000, 17_500, 20_000, 22_500, TCLK_PS - 1]
