@@ -3,7 +3,7 @@
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles
+from cocotb.triggers import ClockCycles, Timer
 
 import filter_golden
 from dut_tb import DutTB
@@ -156,6 +156,61 @@ async def test_saturation_flag(dut): # sat not set for small/non saturated frame
     await set_ctl(tb, g, 1, 2)
     await stream_match(tb, g, random_pairs(rng, 50, -20, 20))
     assert tb.sat() == 1, "debug_o2 did not stay set"
+
+# /////////////////
+# SCLK_IN PHASE TESTS
+# /////////////////
+# On the board, SCLK_IN (20 MHz) has no fixed phase to clk (40 MHz). Input frames
+# reach the clk domain through d_tog and a 2-flop synchronizer (tt_um_filter_top),
+# so a different phase can move a sample by one clk. Every phase must give the
+# same frames, also at the maximum rate (24 clk per sample).
+
+TCLK_PS, TSCLK_PS = 25_000, 50_000
+# SCLK_IN rising edge in ps after a clk rising edge: on the edge, 1 ps either
+# side of it, the falling clk edge (12,500) and steps of 2.5 ns between
+PHASES_PS = [0, 1, 2_500, 5_000, 7_500, 10_000, 12_500, 15_000, 17_500, 20_000, 22_500, TCLK_PS - 1]
+
+class PhaseTB(DutTB): # DutTB with an exact SCLK_IN period and a set phase to clk
+    def __init__(self, dut, phase_ps, tsclk_ps=TSCLK_PS, gap=4):
+        super().__init__(dut, gap=gap)
+        self.phase_ps, self.tsclk_ps = phase_ps, tsclk_ps
+
+    async def _sclk_in(self):
+        # clk starts low: its rising edges are at TCLK/2 + k*TCLK after start();
+        # the first SCLK_IN rise is phase_ps after the one at k = 132 (3.3 us)
+        await Timer(TCLK_PS // 2 + 132 * TCLK_PS + self.phase_ps, "ps")
+        hi = self.tsclk_ps // 2
+        lo = self.tsclk_ps - hi
+        while True:
+            self._set_input(sclk=1)
+            await Timer(1, "ps")
+            self._sclk_rise.set()
+            await Timer(hi - 1, "ps")
+            self._set_input(sclk=0)
+            await Timer(1, "ps")
+            self._sclk_fall.set()
+            await Timer(lo - 1, "ps")
+
+@cocotb.test()
+@cocotb.parametrize(phase_ps=PHASES_PS)
+async def test_sclk_phase(dut, phase_ps): # fixed phase, max rate (gap 4: 12 SCLK = 24 clk per sample)
+    tb = PhaseTB(dut, phase_ps)
+    await tb.reset()
+    g = Golden()
+    await set_ctl(tb, g, 1, 4)
+    await stream_match(tb, g, random_pairs(random.Random(phase_ps), 200))
+    assert tb.ovf() == 0, f"phase {phase_ps} ps: sample dropped (debug_o1 set)"
+
+@cocotb.test()
+@cocotb.parametrize(tsclk_ps=[TSCLK_PS + 5, TSCLK_PS - 5])
+async def test_sclk_drift(dut, tsclk_ps): # SCLK_IN 100 ppm off 20 MHz: the phase moves through a full clk period
+    tb = PhaseTB(dut, 0, tsclk_ps=tsclk_ps)
+    await tb.reset()
+    g = Golden()
+    await set_ctl(tb, g, 1, 4)
+    n = 450 # 450 samples * 12 SCLK * 5 ps = 27 ns > one clk period
+    await stream_match(tb, g, random_pairs(random.Random(tsclk_ps), n))
+    assert tb.ovf() == 0, f"SCLK_IN period {tsclk_ps} ps: sample dropped (debug_o1 set)"
 
 # /////////////////
 # PERFORMANCE TESTS
